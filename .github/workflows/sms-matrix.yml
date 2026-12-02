@@ -1,0 +1,224 @@
+name: SMS Cube-and-Conquer Matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      k:
+        description: "Max clause length k"
+        required: true
+        default: "4"
+      p:
+        description: "Max positive literal occurrences p"
+        required: true
+        default: "3"
+      q:
+        description: "Max negative literal occurrences q (s)"
+        required: true
+        default: "3"
+      v:
+        description: "Number of variables v"
+        required: true
+        default: "7"
+      m:
+        description: "Number of clauses m"
+        required: true
+        default: "10"
+      staircase:
+        description: "ZPS --staircase string (e.g. 201 for (3,1,1), 12 for (2,2,1), 31 for (2,1,1,1))"
+        required: true
+        default: "201"
+      cutoff:
+        description: "SMS --simple-assignment-cutoff for cube generation"
+        required: true
+        default: "18"
+      prerun:
+        description: "SMS --prerun seconds before cubing"
+        required: true
+        default: "15"
+      cube_timeout:
+        description: "Per-cube timeout in seconds"
+        required: true
+        default: "300"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      status: ${{ steps.cubing.outputs.status }}
+      num_cubes: ${{ steps.cubing.outputs.num_cubes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache compiled smsg binary
+        id: cache-sms
+        uses: actions/cache@v4
+        with:
+          path: sms-bin
+          key: smsg-ubuntu2404-v1
+
+      - name: Build SMS if not cached
+        if: steps.cache-sms.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake libboost-program-options-dev
+          git clone --depth 1 https://github.com/markirch/sat-modulo-symmetries.git /tmp/sms
+          cd /tmp/sms && bash build-and-install.sh -l
+          mkdir -p "$GITHUB_WORKSPACE/sms-bin"
+          cp "$HOME/.local/bin/smsg" "$GITHUB_WORKSPACE/sms-bin/smsg"
+          cp /lib/x86_64-linux-gnu/libboost_program_options.so.* "$GITHUB_WORKSPACE/sms-bin/"
+
+      - name: Install PySAT and ZPS QCIR generator
+        run: |
+          python3 -m pip install --break-system-packages -q python-sat
+          mkdir -p /tmp/zps
+          curl -sL 'https://zenodo.org/records/11282310/files/supplementary_material_smallest_k_CNF.zip?download=1' -o /tmp/zps/supp.zip
+          unzip -q /tmp/zps/supp.zip -d /tmp/zps
+          sed -i '/--fix_more/a parser.add_argument("--fix_triple", type=str, default=None)' /tmp/zps/qcir-gen.py
+          sed -i "s/suffix += '_p' + str(args.p)/suffix += '_p' + str(args.p)\n    t = args.p/" /tmp/zps/qcir-gen.py
+
+      - name: Generate QCIR and cubes
+        id: cubing
+        run: |
+          mkdir -p prep /tmp/zps/encoding_k${{ inputs.k }}s${{ inputs.q }}
+          V=${{ inputs.v }}
+          M=${{ inputs.m }}
+          TOT=$((2 * V + M))
+          FNAME=$(cd /tmp/zps && python3 qcir-gen.py ${{ inputs.k }} ${{ inputs.q }} $V $M -p ${{ inputs.p }} -b --staircase ${{ inputs.staircase }} | tail -n 1)
+          cp "/tmp/zps/encoding_k${{ inputs.k }}s${{ inputs.q }}/$FNAME" prep/inst.qcir
+          cp sms-bin/smsg sms-bin/libboost_program_options.so.* prep/
+          chmod +x prep/smsg
+
+          set +e
+          LD_LIBRARY_PATH="$PWD/prep" ./prep/smsg --initial-partition $((2 * V)) $M -v $TOT --qcir prep/inst.qcir \
+            --prerun ${{ inputs.prerun }} --simple-assignment-cutoff ${{ inputs.cutoff }} > prep/cubing.out 2> prep/cubing.err
+          RC=$?
+          set -e
+          echo "Cubing RC=$RC"
+          tail -n 15 prep/cubing.out
+
+          if grep -q '^\[\(' prep/cubing.out; then
+            echo "status=FOUND_PRERUN" >> "$GITHUB_OUTPUT"
+            echo "num_cubes=0" >> "$GITHUB_OUTPUT"
+            grep '^\[\(' prep/cubing.out > prep/found_prerun.txt
+            exit 0
+          fi
+
+          grep '^a .* 0$' prep/cubing.out > prep/cubes.txt || true
+          NC=$(wc -l < prep/cubes.txt)
+          echo "Generated $NC cubes."
+          if [ "$NC" -eq 0 ] && [ "$RC" -eq 20 ]; then
+            echo "status=NONE_PRERUN" >> "$GITHUB_OUTPUT"
+            echo "num_cubes=0" >> "$GITHUB_OUTPUT"
+          elif [ "$NC" -gt 0 ]; then
+            echo "status=CUBES" >> "$GITHUB_OUTPUT"
+            echo "num_cubes=$NC" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: cubing failed (RC=$RC, NC=$NC)"
+            cat prep/cubing.err
+            exit 1
+          fi
+
+      - name: Upload prep bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep-bundle
+          path: prep/
+
+  solve:
+    needs: prepare
+    if: needs.prepare.outputs.status == 'CUBES'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download prep bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-bundle
+          path: prep
+
+      - name: Solve shard cubes in parallel (4 vCPUs/runner)
+        run: |
+          chmod +x prep/smsg
+          mkdir -p out/cubes
+          V=${{ inputs.v }}
+          M=${{ inputs.m }}
+          TOT=$((2 * V + M))
+          NC=${{ needs.prepare.outputs.num_cubes }}
+          SHARD=${{ matrix.shard }}
+          SHARDS=20
+          CT=${{ inputs.cube_timeout }}
+
+          python3 -c "
+          nc, s, S = $NC, $SHARD, $SHARDS
+          for i in range(1 + s, nc + 1, S):
+              print(i)
+          " > shard_cubes.txt
+
+          CNT=$(wc -l < shard_cubes.txt)
+          echo "Shard $SHARD/$SHARDS: solving $CNT cubes out of $NC using $(nproc) workers"
+          if [ "$CNT" -eq 0 ]; then
+            touch "out/shard_${SHARD}.jsonl"
+            exit 0
+          fi
+
+          solve_one() {
+            local cid=$1
+            set +e
+            LD_LIBRARY_PATH="$PWD/prep" ./prep/smsg --initial-partition $((2 * V)) $M -v $TOT --qcir prep/inst.qcir \
+              --cube-file prep/cubes.txt --cubes-range "$cid" "$cid" --cube-timeout "$CT" \
+              > "out/cubes/c_${cid}.out" 2>&1
+            local rc=$?
+            set -e
+            python3 decode_sms.py parse-cube "$V" "$M" "$cid" "$rc" "out/cubes/c_${cid}.out" > "out/cubes/c_${cid}.jsonl"
+            rm -f "out/cubes/c_${cid}.out"
+          }
+          export -f solve_one
+          export V M TOT CT SHARD
+
+          xargs -P "$(nproc)" -I {} bash -c 'solve_one "$@"' _ {} < shard_cubes.txt
+          cat out/cubes/c_*.jsonl > "out/shard_${SHARD}.jsonl"
+          python3 decode_sms.py summarize out/cubes
+
+      - name: Upload shard results
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/shard_${{ matrix.shard }}.jsonl
+
+  summarize:
+    needs: [prepare, solve]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all_results
+
+      - name: Aggregate verdict
+        run: |
+          {
+            echo "## SMS Cube-and-Conquer Result"
+            echo "- Parameters: \`k=${{ inputs.k }}, p=${{ inputs.p }}, q=${{ inputs.q }}, v=${{ inputs.v }}, m=${{ inputs.m }}, staircase=${{ inputs.staircase }}\`"
+            echo "- Prep status: \`${{ needs.prepare.outputs.status }}\` (cubes: \`${{ needs.prepare.outputs.num_cubes }}\`)"
+            if [ "${{ needs.prepare.outputs.status }}" = "NONE_PRERUN" ]; then
+              echo "- **Verdict**: \`PROVEN_NONE\` (during prerun)"
+            elif [ "${{ needs.prepare.outputs.status }}" = "FOUND_PRERUN" ]; then
+              echo "- **Verdict**: \`FOUND_PRERUN\`"
+              cat all_results/prep-bundle/found_prerun.txt
+            else
+              RES=$(python3 decode_sms.py summarize all_results)
+              echo "\`\`\`"
+              echo "$RES"
+              echo "\`\`\`"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
