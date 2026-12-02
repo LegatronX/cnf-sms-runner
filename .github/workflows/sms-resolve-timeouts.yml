@@ -1,0 +1,199 @@
+name: SMS Resolve Timed-Out Cubes
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent_run_id:
+        description: 'Run ID of previous SMS run with TIMEOUT cubes'
+        required: true
+        type: string
+      v:
+        description: 'Number of variables v'
+        required: true
+        type: string
+      m:
+        description: 'Number of clauses m'
+        required: true
+        type: string
+      split_bits:
+        description: 'Number of unassigned edge variables to branch on per timed-out cube (2^split_bits sub-cubes)'
+        required: true
+        default: '6'
+        type: string
+      cube_timeout:
+        description: 'Per sub-cube timeout in seconds'
+        required: true
+        default: '900'
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      num_cubes: ${{ steps.split.outputs.num_cubes }}
+      parent_timeouts: ${{ steps.split.outputs.parent_timeouts }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download parent run artifacts and split timed-out cubes
+        id: split
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p parent prep
+          gh run download "${{ inputs.parent_run_id }}" -R "${{ github.repository }}" -D parent
+          cp parent/prep-bundle/inst.qcir parent/prep-bundle/smsg parent/prep-bundle/libboost_program_options.so.* prep/
+          chmod +x prep/smsg
+
+          python3 - << 'PY'
+          import glob, itertools, json
+
+          v = int("${{ inputs.v }}")
+          m = int("${{ inputs.m }}")
+          split_bits = int("${{ inputs.split_bits }}")
+          tot = 2 * v + m
+          max_edge_var = tot * (tot - 1) // 2
+
+          timeout_ids = []
+          for p in sorted(glob.glob("parent/shard-*/shard_*.jsonl")):
+              with open(p) as f:
+                  for line in f:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      rec = json.loads(line)
+                      if rec.get("status") == "TIMEOUT":
+                          timeout_ids.append(int(rec["cube"]))
+          timeout_ids = sorted(set(timeout_ids))
+          print(f"Found {len(timeout_ids)} TIMEOUT cubes in parent run: {timeout_ids}")
+          if not timeout_ids:
+              raise SystemExit("No TIMEOUT cubes found in parent run!")
+
+          with open("parent/prep-bundle/cubes.txt") as f:
+              orig_cubes = f.readlines()
+
+          subcubes = []
+          for cid in timeout_ids:
+              lits = [int(x) for x in orig_cubes[cid - 1].strip().split()[1:-1]]
+              present = set(abs(x) for x in lits)
+              missing = [var for var in range(1, max_edge_var + 1) if var not in present]
+              if len(missing) < split_bits:
+                  picks = missing
+              else:
+                  step = len(missing) / split_bits
+                  picks = [missing[int(i * step)] for i in range(split_bits)]
+              print(f"Cube {cid}: {len(lits)} lits, {len(missing)} free edge vars -> branching on {picks} ({2**len(picks)} sub-cubes)")
+              for signs in itertools.product([-1, 1], repeat=len(picks)):
+                  extra = [s * var for s, var in zip(signs, picks)]
+                  subcubes.append("a " + " ".join(map(str, lits + extra)) + " 0")
+
+          with open("prep/cubes.txt", "w") as out:
+              out.write("\n".join(subcubes) + "\n")
+          print(f"Total generated sub-cubes: {len(subcubes)}")
+          with open("${{ env.GITHUB_OUTPUT }}" if "${{ env.GITHUB_OUTPUT }}" else "/dev/null", "a"):
+              pass
+          PY
+
+          NC=$(wc -l < prep/cubes.txt)
+          PT=$(python3 -c 'import glob, json; print(len(set(json.loads(l)["cube"] for p in glob.glob("parent/shard-*/shard_*.jsonl") for l in open(p) if l.strip() and json.loads(l).get("status")=="TIMEOUT")))')
+          echo "num_cubes=$NC" >> "$GITHUB_OUTPUT"
+          echo "parent_timeouts=$PT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload prep bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: prep-bundle
+          path: prep/
+
+  solve:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download prep bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: prep-bundle
+          path: prep
+
+      - name: Solve shard sub-cubes in parallel (4 vCPUs/runner)
+        run: |
+          chmod +x prep/smsg
+          mkdir -p out/cubes
+          V=${{ inputs.v }}
+          M=${{ inputs.m }}
+          TOT=$((2 * V + M))
+          NC=${{ needs.prepare.outputs.num_cubes }}
+          SHARD=${{ matrix.shard }}
+          SHARDS=20
+          CT=${{ inputs.cube_timeout }}
+
+          python3 -c "
+          nc, s, S = $NC, $SHARD, $SHARDS
+          for i in range(1 + s, nc + 1, S):
+              print(i)
+          " > shard_cubes.txt
+
+          CNT=$(wc -l < shard_cubes.txt)
+          echo "Shard $SHARD/$SHARDS: solving $CNT sub-cubes out of $NC using $(nproc) workers"
+          if [ "$CNT" -eq 0 ]; then
+            touch "out/shard_${SHARD}.jsonl"
+            exit 0
+          fi
+
+          solve_one() {
+            local cid=$1
+            set +e
+            LD_LIBRARY_PATH="$PWD/prep" ./prep/smsg --initial-partition $((2 * V)) $M -v $TOT --qcir prep/inst.qcir \
+              --cube-file prep/cubes.txt --cubes-range "$cid" "$cid" --cube-timeout "$CT" \
+              > "out/cubes/c_${cid}.out" 2>&1
+            local rc=$?
+            set -e
+            python3 decode_sms.py parse-cube "$V" "$M" "$cid" "$rc" "out/cubes/c_${cid}.out" > "out/cubes/c_${cid}.jsonl"
+            rm -f "out/cubes/c_${cid}.out"
+          }
+          export -f solve_one
+          export V M TOT CT SHARD
+
+          xargs -P "$(nproc)" -I {} bash -c 'solve_one "$@"' _ {} < shard_cubes.txt
+          cat out/cubes/c_*.jsonl > "out/shard_${SHARD}.jsonl"
+          python3 decode_sms.py summarize out/cubes
+
+      - name: Upload shard results
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: out/shard_${{ matrix.shard }}.jsonl
+
+  summarize:
+    needs: [prepare, solve]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+
+      - name: Aggregate verdict
+        run: |
+          {
+            echo "## SMS Timeout Resolution Summary"
+            echo "- Parent run: \`${{ inputs.parent_run_id }}\` (\`${{ needs.prepare.outputs.parent_timeouts }}\` timed-out cubes)"
+            echo "- Parameters: \`v=${{ inputs.v }}, m=${{ inputs.m }}, split_bits=${{ inputs.split_bits }}, cube_timeout=${{ inputs.cube_timeout }}\`"
+            echo "- Sub-cubes: \`${{ needs.prepare.outputs.num_cubes }}\`"
+            python3 decode_sms.py summarize shards
+          } | tee -a "$GITHUB_STEP_SUMMARY"
