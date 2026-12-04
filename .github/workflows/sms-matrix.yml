@@ -97,10 +97,10 @@ jobs:
           echo "Cubing RC=$RC"
           tail -n 15 prep/cubing.out
 
-          if grep -q '^\[\(' prep/cubing.out; then
+          if MODEL=$(grep -m 1 '^[[:space:]]*\[(' prep/cubing.out); then
             echo "status=FOUND_PRERUN" >> "$GITHUB_OUTPUT"
             echo "num_cubes=0" >> "$GITHUB_OUTPUT"
-            grep '^\[\(' prep/cubing.out > prep/found_prerun.txt
+            printf '%s\n' "$MODEL" > prep/found_prerun.txt
             exit 0
           fi
 
@@ -110,7 +110,7 @@ jobs:
           if [ "$NC" -eq 0 ] && [ "$RC" -eq 20 ]; then
             echo "status=NONE_PRERUN" >> "$GITHUB_OUTPUT"
             echo "num_cubes=0" >> "$GITHUB_OUTPUT"
-          elif [ "$NC" -gt 0 ]; then
+          elif [ "$NC" -gt 0 ] && { [ "$RC" -eq 0 ] || [ "$RC" -eq 20 ]; }; then
             echo "status=CUBES" >> "$GITHUB_OUTPUT"
             echo "num_cubes=$NC" >> "$GITHUB_OUTPUT"
           else
@@ -216,7 +216,7 @@ jobs:
               echo "- **Verdict**: \`FOUND_PRERUN\`"
               cat all_results/prep-bundle/found_prerun.txt
             else
-              RES=$(python3 decode_sms.py summarize all_results)
+              RES=$(python3 decode_sms.py summarize all_results '${{ needs.prepare.outputs.num_cubes || '0' }}')
               echo "\`\`\`"
               echo "$RES"
               echo "\`\`\`"
