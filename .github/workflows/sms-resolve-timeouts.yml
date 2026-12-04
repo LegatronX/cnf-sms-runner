@@ -50,7 +50,11 @@ jobs:
           chmod +x prep/smsg
 
           python3 - << 'PY'
-          import glob, itertools, json
+          import itertools
+          import os
+          from pathlib import Path
+
+          from decode_sms import coverage_error, read_results
 
           v = int("${{ inputs.v }}")
           m = int("${{ inputs.m }}")
@@ -58,23 +62,17 @@ jobs:
           tot = 2 * v + m
           max_edge_var = tot * (tot - 1) // 2
 
-          timeout_ids = []
-          for p in sorted(glob.glob("parent/shard-*/shard_*.jsonl")):
-              with open(p) as f:
-                  for line in f:
-                      line = line.strip()
-                      if not line:
-                          continue
-                      rec = json.loads(line)
-                      if rec.get("status") == "TIMEOUT":
-                          timeout_ids.append(int(rec["cube"]))
-          timeout_ids = sorted(set(timeout_ids))
+          orig_cubes = Path("parent/prep-bundle/cubes.txt").read_text().splitlines()
+          results = read_results(Path("parent"))
+          error = coverage_error(results, len(orig_cubes))
+          if error is not None:
+              raise SystemExit(f"Incomplete parent run: {error}")
+          if any(record["status"] not in {"NONE", "TIMEOUT"} for record in results):
+              raise SystemExit("Parent run contains a model or a solver error")
+          timeout_ids = sorted(record["cube"] for record in results if record["status"] == "TIMEOUT")
           print(f"Found {len(timeout_ids)} TIMEOUT cubes in parent run: {timeout_ids}")
           if not timeout_ids:
               raise SystemExit("No TIMEOUT cubes found in parent run!")
-
-          with open("parent/prep-bundle/cubes.txt") as f:
-              orig_cubes = f.readlines()
 
           subcubes = []
           for cid in timeout_ids:
@@ -94,14 +92,10 @@ jobs:
           with open("prep/cubes.txt", "w") as out:
               out.write("\n".join(subcubes) + "\n")
           print(f"Total generated sub-cubes: {len(subcubes)}")
-          with open("${{ env.GITHUB_OUTPUT }}" if "${{ env.GITHUB_OUTPUT }}" else "/dev/null", "a"):
-              pass
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"num_cubes={len(subcubes)}", file=out)
+              print(f"parent_timeouts={len(timeout_ids)}", file=out)
           PY
-
-          NC=$(wc -l < prep/cubes.txt)
-          PT=$(python3 -c 'import glob, json; print(len(set(json.loads(l)["cube"] for p in glob.glob("parent/shard-*/shard_*.jsonl") for l in open(p) if l.strip() and json.loads(l).get("status")=="TIMEOUT")))')
-          echo "num_cubes=$NC" >> "$GITHUB_OUTPUT"
-          echo "parent_timeouts=$PT" >> "$GITHUB_OUTPUT"
 
       - name: Upload prep bundle
         uses: actions/upload-artifact@v4
@@ -195,5 +189,5 @@ jobs:
             echo "- Parent run: \`${{ inputs.parent_run_id }}\` (\`${{ needs.prepare.outputs.parent_timeouts }}\` timed-out cubes)"
             echo "- Parameters: \`v=${{ inputs.v }}, m=${{ inputs.m }}, split_bits=${{ inputs.split_bits }}, cube_timeout=${{ inputs.cube_timeout }}\`"
             echo "- Sub-cubes: \`${{ needs.prepare.outputs.num_cubes }}\`"
-            python3 decode_sms.py summarize shards
+            python3 decode_sms.py summarize shards '${{ needs.prepare.outputs.num_cubes || '0' }}'
           } | tee -a "$GITHUB_STEP_SUMMARY"
